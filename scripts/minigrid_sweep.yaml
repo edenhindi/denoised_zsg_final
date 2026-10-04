@@ -27,8 +27,8 @@ command:
   - ${program}
   - --configs
   - minigrid_confound
-  # - denoised
-  # - info_losses
+  - denoised
+  - info_losses
   - --task
   - minigrid_navigate
   - --minigrid_layout
@@ -50,5 +50,5 @@ command:
   - --wandb_group
   - empty4_b256
   - --exp_label
-  - baseline_t4_longer
+  - denoised_t4_longer
   - ${args}

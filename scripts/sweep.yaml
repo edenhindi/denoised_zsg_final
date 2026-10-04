@@ -47,10 +47,8 @@ command:
   - "0"
   - --exp_label
   - bandits_ablation
-  - --reward_head_task
-  - "False"
-  - --cont_head_task
-  - "False"
+  - --xi_ctx_cond
+  - "True"
   - --kl_free
   - "0.5"
   - ${args}
