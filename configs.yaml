@@ -84,6 +84,13 @@ defaults:
   # without passing the bandits block: --use_distractor False
   use_distractor: True
 
+  # cex-bench config to load: any name from cex_bench.available(). Note `bandit`,
+  # not `bandits` -- that is this repo's own env block.
+  cex_config: 'bandit'
+  # Let cex-bench count the episodes per trial instead of MetaLearningEnv. Only the
+  # *_2ep configs need it, with num_meta_episodes: 1.
+  cex_own_trial: False
+
   # Exogenous module. An action-free RSSM (xi_t -> xi_{t+1}) whose decoded output is
   # added to the endogenous decoder's, for observation keys only. The policy and the
   # imagination rollout stay endogenous-only, so xi can absorb observation structure
@@ -519,6 +526,96 @@ bandits_drift:
   logdir: ./bandits_drift
   static_distractor: False
 
+# The bandit experiment with the task space supplied by cex-bench instead of
+# envs/bandits.py. Pass this block alone; it inherits nothing from `bandits`.
+#   python dreamer.py --configs cex_bandit denoised --task cex_bandit
+#   python dreamer.py --configs cex_bandit --task cex_bandit --cex_config bandit_drift
+cex_bandit:
+  steps: 1e5
+  reach_wm_horizon_limit: 2e4
+  logdir: ./cex_bandit
+  cex_config: 'bandit'
+  encoder: { mlp_keys: '.*', cnn_keys: '$^', mlp_layers: 2, mlp_units: 64 }
+  decoder: { mlp_keys: '.*', cnn_keys: '$^', mlp_layers: 2, mlp_units: 64, mlp_sigmoid: True }
+  units: 64
+  actor_dist: 'onehot'
+  imag_gradient: 'reinforce'
+  imag_horizon: 10
+  all_layers: 2
+  train_ratio: 0.1
+  max_episode_length: 20
+  initial_wm_horizon: 10
+  num_meta_episodes: 1
+  meta_learning: True
+  task_split: True
+  test_repeats: 10
+  prefill: 8
+  # cex-bench ships bandit as 24/0/24, but TaskSampler needs a non-empty val split.
+  # Sizing val like test keeps train at 24, at the cost of generating 72 tasks where
+  # the benchmark defines 48 -- so returns are not comparable to the published row.
+  task_train_size: 24
+  task_val_size: 24
+  task_test_size: 24
+
+  actor_lr: 3e-04
+  model_lr: 1e-3
+  value_lr: 3e-04
+  discount: 0.99
+
+  log_every: 500
+
+# cex-bench ant directional locomotion: walk in one of 4 directions, with a per-task
+# distractor sharing the 44-dim observation vector with proprioception.
+#   python dreamer.py --configs cex_ant denoised --task cex_ant
+#   python dreamer.py --configs cex_ant --task cex_ant --use_distractor False
+# Continuous 8-dim actions and an unbounded observation, so unlike cex_bandit this
+# keeps the default normal actor and no mlp_sigmoid on the decoder.
+cex_ant:
+  steps: 20e6
+  reach_wm_horizon_limit: 10e6
+  logdir: ./cex_ant
+  cex_config: 'ant_dir_2ep'
+  encoder: { mlp_keys: '.*', cnn_keys: '$^' }
+  decoder: { mlp_keys: '.*', cnn_keys: '$^' }
+  # ant_dir_2ep runs the trial itself: 2 episodes of 200 steps, plus time_feature,
+  # which puts trial progress in the observation (45 dims, not 44) so the agent can
+  # tell the explore episode from the exploit one. MetaLearningEnv must therefore
+  # count 1 "episode" of the full 400-step trial -- its step() truncates at
+  # max_episode_length whatever the inner env intends, so 200 here would cut the
+  # trial in half and the second episode would never run.
+  cex_own_trial: True
+  max_episode_length: 400
+  initial_wm_horizon: 50
+  num_meta_episodes: 1
+  meta_learning: True
+  # One env step is Ant-v4's dt = 0.05 s, so the default 10 imagines 0.5 s -- about
+  # half a gait cycle. Walking from a standstill costs control and pays velocity only
+  # after the push-off, so inside 10 steps the actor sees the cost and never the
+  # payoff, and standing still is optimal under its own objective: five seeds all
+  # plateaued at ~172 against ~203 for standing and ~801 for the published PPO, with
+  # episode length 195/200 and a max of 204.5 over 1800 episodes. 30 steps is 1.5 s,
+  # one to three gait cycles, so both ends of the trade are inside the rollout.
+  imag_horizon: 30
+  task_split: True
+  test_repeats: 3
+  # cex-bench ships ant_dir as 20/0/40. direction = 2*pi*(id % 4)/4, so val has to
+  # be a multiple of 4 to cover the directions; 20 train / 20 val / 40 test gives 5
+  # tasks per direction in val and generates 80 tasks where the benchmark defines
+  # 60, so returns are not comparable to the published row.
+  task_train_size: 20
+  task_val_size: 20
+  task_test_size: 40
+  # Gaussian noise on the collected action, to keep the data diverse once the actor's
+  # sigma saturates at actor_min_std (the entropy bonus is O(0.002) against an O(1)
+  # normalized advantage, so it loses). Kept small: the ant's early reward is mostly
+  # the alive bonus, and perturbing torques makes it fall, which ends the episode and
+  # costs more than the exploration gains. eval_noise is 0, so eval stays
+  # deterministic.
+  expl_amount: 0.05
+  actor_lr: 6e-05
+  model_lr: 2e-4
+  value_lr: 6e-05
+
 # Image-observation counterpart of `bandits`: navigate to a hidden goal while a
 # per-task colour tint offers "tint -> goal position" as a shortcut.
 #   python dreamer.py --configs minigrid_confound --task minigrid_navigate
@@ -632,12 +729,12 @@ info_losses:
   # unless `denoised` is also passed.
   use_exo: True
   endo_exo_mi_scale: 0.0
-  act_endo_mi_scale: 1.0
-  act_exo_mi_scale: 1.0
+  act_endo_mi_scale: 0.5
+  act_exo_mi_scale: 0.5
   act_exo_mi_est: 'mine'
   rew_exo_mi_est: 'mine'
-  rew_endo_mi_scale: 1.0
-  rew_exo_mi_scale: 1.0
+  rew_endo_mi_scale: 0.5
+  rew_exo_mi_scale: 0.5
   embed_exo_mi_scale: 0.0
 
 debug:

@@ -1,0 +1,62 @@
+# Five seeds of denoised + info_losses on cex-bench ant_dir_2ep, to measure
+# run-to-run spread.
+#   wandb sweep scripts/cex_ant_sweep.yaml
+#   wandb agent <sweep-id>       # one agent per GPU
+#
+# Published recurrent-PPO reference for ant_dir_2ep: train 1333, test 357,
+# control 950, at 20M steps. Control: add --use_distractor False.
+#
+# Ant's direction is only identifiable once the agent walks: the reward's
+# directional term is <direction, velocity>, so a fallen or flailing ant sees the
+# same reward whatever the task (task_id alone explains ~14% of reward variance,
+# against ~100% for the bandit). Expect no measurable gap until locomotion emerges.
+program: dreamer.py
+method: grid
+project: dreamer-v3
+
+metric:
+  name: eval_return
+  goal: maximize
+
+parameters:
+  seed:
+    values: [0, 1, 2, 3, 4]
+
+# dreamer.py takes "--flag value", so this needs ${args}, not
+# ${args_no_hyphens}, and --configs must come before it.
+command:
+  - ${env}
+  - python
+  - ${program}
+  - --configs
+  - cex_ant
+  - denoised
+  - info_losses
+  - --task
+  - cex_ant
+  - --probe_early_steps
+  - "3"
+  # Both off, against `denoised`, which sets them True -- on the CLI because a later
+  # config block wins over an earlier one, so cex_ant cannot override denoised.
+  # reward_head_task hands the reward head the task so feat need not encode it, but
+  # ant's reward is mostly state/action: task_id alone explains only ~14% of its
+  # variance, against ~100% for bandits. cont_head_task is for envs that terminate at
+  # a task-specific goal; ant terminates on falling, which is the same in every
+  # direction, so the embedding carries no termination information at all.
+  # - --reward_head_task
+  # - "False"
+  # - --cont_head_task
+  # - "False"
+  # mamba_context left on, so batch_length derives to num_meta_episodes *
+  # max_episode_length = 400. A trial is 400 steps with the explore -> exploit
+  # boundary at 200, so a shorter window never contains the transition the agent
+  # is supposed to learn.
+  - --reconstruction_window
+  - "0"
+  - --probe_state
+  - "True"
+  - --wandb_group
+  - cex_ant
+  - --exp_label
+  - denoised
+  - ${args}

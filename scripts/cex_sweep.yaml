@@ -1,0 +1,50 @@
+# Five seeds of denoised + info_losses on the cex-bench bandit task space.
+#   wandb sweep scripts/cex_sweep.yaml
+#   wandb agent <sweep-id>       # one agent per GPU
+#
+# Reference points at 20 steps / 6 arms: random ~3.3, always-wrong-arm 0, oracle 20.
+# Roughly one run in three never learns explore-exploit, so read the seeds together.
+# Control: add --use_distractor False.
+program: dreamer.py
+method: grid
+project: dreamer-v3
+
+metric:
+  name: eval_return
+  goal: maximize
+
+parameters:
+  seed:
+    values: [0, 1, 2, 3, 4]
+
+# dreamer.py takes "--flag value", so this needs ${args}, not
+# ${args_no_hyphens}, and --configs must come before it.
+command:
+  - ${env}
+  - python
+  - ${program}
+  - --configs
+  - cex_bandit
+  - denoised
+  - info_losses
+  - --task
+  - cex_bandit
+  - --cex_config
+  - bandit
+  - --probe_state
+  - "True"
+  - --probe_early_steps
+  - "3"
+  - --random_until
+  - "16000"
+  - --reconstruction_window
+  - "0"
+  - --xi_ctx_cond
+  - "True"
+  - --kl_free
+  - "0.5"
+  - --wandb_group
+  - cex_bandit_denoised
+  - --exp_label
+  - cex_bandit_denoised
+  - ${args}

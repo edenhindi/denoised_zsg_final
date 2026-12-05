@@ -51,6 +51,11 @@ class NormalizeActions(gym.Wrapper):
         original = np.where(self._mask, original, action)
         return self.env.step(original)
 
+    # As OneHotAction: the driver passes the task positionally down the wrapper
+    # chain, and gym.Wrapper.reset does not take it.
+    def reset(self, task=None):
+        return _reset(self.env, task)
+
 
 class OneHotAction(gym.Wrapper):
     def __init__(self, env):

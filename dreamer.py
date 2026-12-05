@@ -283,6 +283,19 @@ def make_env(config, mode, index=0):
                                 num_steps=config.max_episode_length,
                                 use_distractor=config.use_distractor)
         env = wrappers.OneHotAction(env)
+    elif suite == "cex":
+        import envs.cex as cex
+
+        # No task state to seed: the env is handed the exact task config to run.
+        # own_trial leaves the episode count to cex-bench for the *_2ep configs,
+        # whose time_feature observation only exists when it owns the trial.
+        env = cex.CexEnv(config.cex_config,
+                         use_distractor=config.use_distractor,
+                         own_trial=config.cex_own_trial)
+        if hasattr(env.action_space, "n"):
+            env = wrappers.OneHotAction(env)
+        else:
+            env = wrappers.NormalizeActions(env)
     elif suite == "minigrid":
         import envs.minigrid_confound as minigrid_confound
 
@@ -401,6 +414,12 @@ def make_sampler(config):
     if suite == "bandits":
         import envs.bandits as bandits
         return bandits.make_sampler(config)
+    if suite == "cex":
+        import envs.cex as cex
+        warning = cex.check_split_sizes(config)
+        if warning:
+            print(f"WARNING: {warning}")
+        return cex.make_sampler(config)
     if suite == "minigrid":
         import envs.minigrid_confound as minigrid_confound
         return minigrid_confound.make_sampler(config)
