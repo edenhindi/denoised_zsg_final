@@ -236,6 +236,43 @@ class _Term:
         return m
 
 
+#: Conditioning blocks per term, per `mi_cond_form`. Each entry is
+#: (tensor, when, detach): `tensor` names a stream in the map `compute` builds,
+#: `when` is 'cur' (t, i.e. [:, :-1]) or 'next' (t+1, i.e. [:, 1:]), and `detach`
+#: cuts the gradient through that block. The task one-hot `e` is prepended by
+#: `_pair_inputs` and is already gradient-free.
+#:
+#: 'v1' -- each term reads exactly one stream, (e, stream_t, stream_{t+1}).
+_V1_BLOCKS = {
+    "act_endo": (("endo", "cur", False), ("endo", "next", False)),
+    "act_exo": (("exo", "cur", False), ("exo", "next", False)),
+    "rew_endo": (("endo", "cur", False), ("endo", "next", False)),
+    "rew_exo": (("exo", "cur", False), ("exo", "next", False)),
+}
+#: 'v2' -- the mixed-stream form:
+#:     + I(l^s_{t+1}, l^s_t, i ; a_t)              maximized
+#:     + I(l^s_t, a_t, i ; G)                      maximized
+#:     - I(l^xi_{t+1}, l^s_t, i ; a_t)             minimized
+#:     - I(l^xi_t, l^s_t, a_t, i ; G)              minimized
+#:
+#: The exogenous terms condition on the endogenous l^s_t, so each is a
+#: *conditional* MI: what xi says about the action/return beyond what the
+#: endogenous latent already says. That conditioning block is detached. Left
+#: attached, minimizing the exo bound could be satisfied by degrading the
+#: endogenous stream until xi looks uninformative relative to it, rather than by
+#: cleaning xi -- the gradient would reach the endogenous stream through a term
+#: whose job is to constrain the exogenous one. The stream a term measures always
+#: keeps its gradient; only the l^s condition on the exo terms is cut.
+_V2_BLOCKS = {
+    "act_endo": (("endo", "next", False), ("endo", "cur", True)),
+    "act_exo": (("exo", "next", False), ("endo", "cur", True)),
+    "rew_endo": (("endo", "cur", False), ("action", "next", False)),
+    "rew_exo": (("exo", "cur", False), ("endo", "cur", True),
+                ("action", "next", False)),
+}
+_COND_FORMS = {"v1": _V1_BLOCKS, "v2": _V2_BLOCKS}
+
+
 class InfoLosses(nn.Module):
     """Every mutual-information term the world model carries.
 
@@ -247,6 +284,11 @@ class InfoLosses(nn.Module):
         rew_endo_mi  I((e, s, s'); G)    maximized -- endogenous stays return-informative
         rew_exo_mi   I((e, xi, xi'); G)  minimized -- exogenous does not encode return
         embed_exo_mi I(embed; xi_stoch)  minimized -- at the encoder bottleneck
+
+    The four pair terms' conditioning sets are `mi_cond_form`; the list above is
+    'v1'. See `_V2_BLOCKS` for the mixed-stream alternative, where the exogenous
+    terms additionally condition on a detached endogenous latent and the reward
+    terms condition on (l_t, a_t) rather than (l_t, l_{t+1}).
 
     G is the discounted return-to-go computed from the rewards actually observed
     in the buffer: a scalar for the MINE term, two-hot for the categorical CLUB
@@ -283,6 +325,12 @@ class InfoLosses(nn.Module):
         self._use_exo = use_exo
         self._terms = []
 
+        form = getattr(config, "mi_cond_form", "v1")
+        if form not in _COND_FORMS:
+            raise ValueError(
+                f"mi_cond_form must be one of {sorted(_COND_FORMS)}, got {form!r}")
+        self._blocks = _COND_FORMS[form]
+
         z_stoch = (config.dyn_stoch * config.dyn_discrete
                    if config.dyn_discrete else config.dyn_stoch)
         xi_stoch = (config.xi_stoch * config.xi_discrete
@@ -290,6 +338,13 @@ class InfoLosses(nn.Module):
         feat_size = config.dyn_deter + z_stoch
         xi_feat_size = (config.xi_deter + xi_stoch
                         if config.xi_head_input == "feat" else config.xi_deter)
+        # Widths come from the same block declaration `_pair_inputs` builds from, so
+        # the two cannot disagree. This matters because act_exo has the same total
+        # width under v1 and v2 while its tensors differ -- hand-written sizes would
+        # let a wrong block list estimate the wrong quantity without ever erroring.
+        self._block_sizes = {"endo": feat_size, "exo": xi_feat_size,
+                             "action": config.num_actions}
+        cond_size = self._cond_size
 
         # --- endo_exo_mi: I(z; xi) ---
         if use_exo and self._opt_for("endo_exo_mi", "scale") > 0:
@@ -353,10 +408,9 @@ class InfoLosses(nn.Module):
         # --- Action terms. Both condition on a fixed one-hot of the task id: a
         # learned embedding would take gradients from these same objectives and
         # could satisfy them by reshaping the task code rather than the streams.
-        task_code = config.task_train_size
         if self._opt_for("act_endo_mi", "scale") > 0:
             est = MINE(
-                task_code + 2 * feat_size, config.num_actions,
+                cond_size("act_endo"), config.num_actions,
                 self._opt_for("act_endo_mi", "hidden"),
                 self._opt_for("act_endo_mi", "layers"),
                 config.act, config.norm,
@@ -376,7 +430,7 @@ class InfoLosses(nn.Module):
                 # true MI -- but it has no variance to pin, unlike the Gaussian
                 # CLUB on a one-hot action. Unclamped, like every lower bound here.
                 est = MINE(
-                    task_code + 2 * xi_feat_size, config.num_actions,
+                    cond_size("act_exo"), config.num_actions,
                     self._opt_for("act_exo_mi", "hidden"),
                     self._opt_for("act_exo_mi", "layers"),
                     config.act, config.norm,
@@ -387,7 +441,7 @@ class InfoLosses(nn.Module):
                 self._act_exo = self._register("act_exo_mi", est, sign=1, clamp=False)
             elif kind == "club":
                 est = CLUB(
-                    task_code + 2 * xi_feat_size, config.num_actions,
+                    cond_size("act_exo"), config.num_actions,
                     self._opt_for("act_exo_mi", "hidden"),
                     self._opt_for("act_exo_mi", "layers"),
                     config.act, config.norm,
@@ -406,7 +460,7 @@ class InfoLosses(nn.Module):
             # Scalar return, as r2dreamer passes it: a 255-wide two-hot is a sparse
             # input on which T has to learn every bucket separately.
             est = MINE(
-                task_code + 2 * feat_size, 1,
+                cond_size("rew_endo"), 1,
                 self._opt_for("rew_endo_mi", "hidden"),
                 self._opt_for("rew_endo_mi", "layers"),
                 config.act, config.norm,
@@ -425,7 +479,7 @@ class InfoLosses(nn.Module):
                 # on the scalar G the rew_endo MINE also takes, so rew_diff
                 # compares like with like.
                 est = MINE(
-                    task_code + 2 * xi_feat_size, 1,
+                    cond_size("rew_exo"), 1,
                     self._opt_for("rew_exo_mi", "hidden"),
                     self._opt_for("rew_exo_mi", "layers"),
                     config.act, config.norm,
@@ -442,7 +496,7 @@ class InfoLosses(nn.Module):
                 # near-equidistant in L2. One group of `bins` classes, so chance is
                 # ln(bins).
                 est = networks.CategoricalCLUB(
-                    task_code + 2 * xi_feat_size, 1, self._rew_bins,
+                    cond_size("rew_exo"), 1, self._rew_bins,
                     self._opt_for("rew_exo_mi", "hidden"),
                     self._opt_for("rew_exo_mi", "layers"),
                     config.act, config.norm,
@@ -452,6 +506,16 @@ class InfoLosses(nn.Module):
                 raise ValueError(f"rew_exo_mi_est must be 'mine' or 'club', got {kind!r}")
         else:
             self._rew_exo = None
+
+    def _cond_size(self, term):
+        """Width of a term's conditioning vector, task one-hot included.
+
+        Derived from the same block list `_pair_inputs` concatenates, so the
+        estimator's declared input size and the tensor it actually receives cannot
+        drift apart.
+        """
+        return (self._config.task_train_size
+                + sum(self._block_sizes[name] for name, _, _ in self._blocks[term]))
 
     def _opt_for(self, term, key):
         """`<term>_<key>` if set, else the shared `mi_<key>`.
@@ -529,25 +593,31 @@ class InfoLosses(nn.Module):
         z, x = post[key], xi_post[key]
         return z.reshape(*z.shape[:2], -1), x.reshape(*x.shape[:2], -1)
 
-    def _pair_inputs(self, stream_feat, data, target):
-        """Build ((task_onehot, s, s'), target) for an action or reward term.
+    def _pair_inputs(self, term, tensors, data, target):
+        """Build ((task_onehot, *blocks), target) for an action or reward term.
 
         Returns (x, y) already flattened to (N, dim), or None when no step in the
-        batch carries a usable label. `stream_feat` is the endogenous or exogenous
-        feature and `target` the action or two-hot return; the pairing and masking
+        batch carries a usable label. The conditioning blocks come from
+        `self._blocks[term]` -- see `_V1_BLOCKS` / `_V2_BLOCKS` -- and `tensors`
+        maps a block name to the full (B, T, ...) stream. The pairing and masking
         are identical for all four terms.
 
-        s' is the next observed step, so the last timestep has no successor and is
-        dropped. Steps whose task_id falls outside the train split are dropped too:
-        the one-hot has one column per train task, and an unlabelled step (-1)
-        would set the wrong column rather than error.
+        Every block is read at t ('cur', [:, :-1]) or t+1 ('next', [:, 1:]), so the
+        last timestep has no successor and is dropped. Steps whose task_id falls
+        outside the train split are dropped too: the one-hot has one column per
+        train task, and an unlabelled step (-1) would set the wrong column rather
+        than error.
 
-        The target is taken at s', not s: the buffer stores with each observation
-        the action that produced it, so target[:, 1:] is the action (and the
-        reward-to-go starting with the reward) of the s -> s' transition.
-        target[:, :-1] would be the action that produced s instead. Pairs where s'
-        opens a new episode are dropped: s belongs to the previous episode, and the
-        action stored at a reset is the zero fill from add_to_cache.
+        'next' is what makes the action and reward blocks line up: the buffer stores
+        with each observation the action that produced it, so action[:, 1:] is the
+        action of the t -> t+1 transition (a_t), and target[:, 1:] likewise. Taking
+        them at [:, :-1] would be the action that produced s instead. Pairs where
+        t+1 opens a new episode are dropped: t belongs to the previous episode, and
+        the action stored at a reset is the zero fill from add_to_cache.
+
+        A block flagged `detach` is cut from the graph. Used for the endogenous
+        latent when it only conditions an exogenous term: the gradient would
+        otherwise let that term be satisfied by degrading the endogenous stream.
         """
         n = self._config.task_train_size
         task = data["task_id"].long()
@@ -556,12 +626,17 @@ class InfoLosses(nn.Module):
         valid = ((task >= 0) & (task < n))[:, :-1] & ~data["is_first"][:, 1:].bool()
         if not torch.any(valid):
             return None
+        blocks = self._blocks[term]
+        dtype = tensors[blocks[0][0]].dtype
         # Clamp before the one-hot: invalid rows are masked out immediately after,
         # but the index itself must be in range or the scatter faults.
-        e = torch.nn.functional.one_hot(
-            task[:, :-1].clamp(0, n - 1), n
-        ).to(stream_feat.dtype)
-        x = torch.cat([e, stream_feat[:, :-1], stream_feat[:, 1:]], -1)
+        parts = [torch.nn.functional.one_hot(
+            task[:, :-1].clamp(0, n - 1), n).to(dtype)]
+        for name, when, detach in blocks:
+            block = tensors[name]
+            block = block[:, 1:] if when == "next" else block[:, :-1]
+            parts.append(block.detach() if detach else block)
+        x = torch.cat(parts, -1)
         y = target[:, 1:]
         # Masking after the concat keeps the pairing intact: flattening first and
         # then selecting would let a dropped row's successor pair with the wrong
@@ -632,15 +707,18 @@ class InfoLosses(nn.Module):
                 (embed, xi_stoch.reshape(*xi_stoch.shape[:2], -1))
             )
             self._add_timing(timing, "embed_exo_mi", time.time() - t)
+        # Every block any term can name. Sliced and optionally detached per block
+        # by _pair_inputs, so a stream appears here once however many terms read it.
+        tensors = {"endo": feat, "exo": xi_feat, "action": data["action"]}
         if self._act_endo is not None or self._act_exo is not None:
             t = time.time()
             action = data["action"]
             if self._act_endo is not None:
                 total = total + self._act_endo.compute(
-                    self._pair_inputs(feat, data, action))
+                    self._pair_inputs("act_endo", tensors, data, action))
             if self._act_exo is not None:
                 total = total + self._act_exo.compute(
-                    self._pair_inputs(xi_feat, data, action))
+                    self._pair_inputs("act_exo", tensors, data, action))
             self._add_timing(timing, "act_mi", time.time() - t)
         if self._rew_endo is not None or self._rew_exo is not None:
             t = time.time()
@@ -648,11 +726,12 @@ class InfoLosses(nn.Module):
             ret = self._return_target(data)
             if self._rew_endo is not None:
                 total = total + self._rew_endo.compute(
-                    self._pair_inputs(feat, data, ret))
+                    self._pair_inputs("rew_endo", tensors, data, ret))
             if self._rew_exo is not None:
                 mine = isinstance(self._rew_exo.estimator, MINE)
                 total = total + self._rew_exo.compute(self._pair_inputs(
-                    xi_feat, data, ret if mine else self._two_hot(ret)))
+                    "rew_exo", tensors, data,
+                    ret if mine else self._two_hot(ret)))
             self._add_timing(timing, "rew_mi", time.time() - t)
         return total
 

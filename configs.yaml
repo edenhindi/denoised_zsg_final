@@ -219,6 +219,19 @@ defaults:
   # streams. s' is the next step, so the last timestep is dropped, as are steps
   # whose task_id is unlabelled or outside the train split.
 
+  # Which conditioning set the four pair terms use. 'v1' is the form above: each
+  # term reads one stream, I((e, s, s'); .). 'v2' is the mixed-stream form
+  #     + I(l^s_{t+1}, l^s_t, i ; a_t)     - I(l^xi_{t+1}, l^s_t, i ; a_t)
+  #     + I(l^s_t, a_t, i ; G)             - I(l^xi_t, l^s_t, a_t, i ; G)
+  # where the exogenous terms also condition on the endogenous latent, making each
+  # a conditional MI: what xi adds about the action/return beyond what the
+  # endogenous latent already says. That l^s condition is detached -- attached, the
+  # exo terms could be minimized by degrading the endogenous stream instead of
+  # cleaning xi. The reward terms condition on (l_t, a_t) rather than (l_t, l_t+1);
+  # the target stays the return-to-go G, as in v1. Estimator input widths are
+  # derived from the same block declaration, so they follow automatically.
+  mi_cond_form: 'v1'
+
   # Detached linear probes from deter/stoch to task id and optimal arm. Diagnostic
   # only: they never affect the world model. Needs labelled task_ids.
   probe_state: False
